@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.env
+socks5.json
+socks5.empty
+socks-previous/
+socks-v1-backup*/
