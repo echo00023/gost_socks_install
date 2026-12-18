@@ -10,13 +10,43 @@ from pathlib import Path
 from test_manager import app
 
 
-def login(addr, user, password):
+def check_relay(sock, data):
+    """Exercise CONNECT with a local listener and a short round trip."""
+    with socket.socket() as target:
+        target.settimeout(3)
+        target.bind(("127.0.0.1", 0))
+        target.listen(1)
+        host, port = target.getsockname()
+        sock.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(host) + port.to_bytes(2, "big"))
+        assert data.read(3) == b"\x05\x00\x00", "CONNECT failed"
+        atyp = data.read(1)
+        size = {b"\x01": 4, b"\x04": 16}.get(atyp)
+        if atyp == b"\x03":
+            size = data.read(1)[0]
+        assert size and len(data.read(size + 2)) == size + 2
+        with target.accept()[0] as peer:
+            peer.settimeout(3)
+            sock.sendall(b"ping")
+            with peer.makefile("rb") as incoming:
+                assert incoming.read(4) == b"ping"
+            peer.sendall(b"pong")
+            assert data.read(4) == b"pong"
+
+
+def login(addr, user, password, relay=False):
     username, key = user.encode(), password.encode()
     with socket.create_connection(addr, timeout=2) as sock, sock.makefile("rb") as data:
-        sock.sendall(b"\x05\x01\x02")
+        # Even a client offering anonymous access first must authenticate.
+        sock.sendall(b"\x05\x02\x00\x02")
         assert data.read(2) == b"\x05\x02", "expected RFC 1929"
         sock.sendall(bytes((1, len(username))) + username + bytes([len(key)]) + key)
-        return data.read(2) == b"\x01\x00"
+        reply = data.read(2)
+        assert len(reply) == 2 and reply[0] == 1, "missing RFC 1929 reply"
+        if reply[1] != 0:
+            return False
+        if relay:
+            check_relay(sock, data)
+        return True
 
 
 def exercise(binary):
@@ -29,7 +59,7 @@ def exercise(binary):
         app.ROOT = Path(tmp)
         cfg = app.ROOT / "check.json"
         rows = {(p, "first"): (host, "A:@#%＆?!\\'\""), (p, "second"): (host, "other secret"),
-                (q, "first"): (host, "different!")}
+                (q, "first"): (host, "different!"), (q, "演示"): (host, "测试 密码/%")}
         for stage in (1, 2):
             raw = json.dumps(app.encode(rows)).encode()
             assert app.decode(raw) == rows
@@ -45,7 +75,7 @@ def exercise(binary):
                     assert proc.poll() is None and time.monotonic() < deadline, "GOST not ready"
                     time.sleep(0.05)
                 for (number, user), (_, pw) in rows.items():
-                    assert login((host, number), user, pw)
+                    assert login((host, number), user, pw, relay=True)
                 assert not login((host, p), "first", "different!")
                 assert not login((host, q), "second", "other secret")
                 if stage == 2:
@@ -63,7 +93,7 @@ def exercise(binary):
             if stage == 1:
                 rows = app.change(rows, (p, "first"), (p, "first", host, "new password"))
                 rows = app.change(rows, (p, "second"))
-    print("real GOST parser, RFC 1929, port isolation, update and deletion passed")
+    print("real GOST parser, RFC 1929, loopback relay, port isolation, update and deletion passed")
 
 
 if __name__ == "__main__":

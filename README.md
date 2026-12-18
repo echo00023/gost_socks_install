@@ -88,11 +88,15 @@ gost-socks check
 
 ## 异常恢复
 
-写入前检查端口、配置结构和 GOST 解析结果。使用进程锁、重新读取原状态、同目录临时文件和原子替换。所有端口必须在同一轮检查中通过认证方式协商。手动启动失败会尝试停服并核实结果。变更失败时，只有在确认停服并核实原文件内容、权限和服务配置后才尝试恢复原运行状态。若 systemd 明确报告达到启动上限，回退时仅对该服务重置一次失败计数。强制断电、磁盘损坏或系统服务本身故障仍可能需要人工处理。
+写入前检查端口、配置结构和 GOST 解析结果。使用进程锁、重新读取原状态、同目录临时文件和原子替换。首次安装和删空后重新添加账号时，先启动并在同一轮检查中核实所有端口要求账号认证，再开启自启。手动启动失败会尝试停服并核实结果。若 systemd 明确报告达到启动上限，回退时仅对该服务重置一次失败计数。
+
+- OpenRC 仅在状态码为 `3`（stopped）时确认停服。`16`（inactive）、`32`（crashed）、`64`（unsupervised）以及启停中的状态都不能用于清理接管文件。未确认状态时不会删除最后一个账号。
+- 已确认停服但取消自启失败时，更新操作仍会尽力恢复并核对原文件，保留恢复记录且不重启。首装没有旧服务可恢复，会保留管理文件。**自启可能仍开着，重启机器前请先核实磁盘配置和开机设置。**
+- `socks.pending` 存在时禁止写入账号、启动、重启及开启自启。即使配置不完整，只要服务文件仍与脚本模板完全一致，也可以用 `gost-socks stop` 和 `gost-socks disable` 控制服务。若管理命令尚未写入，可用新脚本加相同子命令。
 
 1. 先查看 `gost-socks status` 和 `gost-socks check`。systemd 可在本机查看 `journalctl -u gost -n 50 --no-pager`，OpenRC 可查看 `rc-service gost status`。发布日志前先脱敏。
-2. 如提示停服失败，请用 `systemctl stop gost` 或 `rc-service gost stop` 核实停服及自启状态。进程可能仍在运行，请先限制外部访问，保留程序、管理命令、配置与服务文件。
-3. 若安装中断或回退未完成，确认没有正在执行的管理操作。先保留现状，按 `socks.pending` 的 `backup` 找到备份。根据 `manifest.json` 核对每个原文件的 SHA256、原权限和位置。`null` 表示该文件先前不存在。只恢复对应的托管文件，不要覆盖同目录的其他内容。恢复非空配置时不应保留空账号标记。恢复旧版需配套使用旧服务文件及适用的环境文件。
+2. 确认没有正在执行的管理操作，限制外部访问，先保留现状。确认是目标服务后执行停服和取消自启。systemd 用 `systemctl status gost` 和 `systemctl is-enabled gost` 核实，OpenRC 用 `rc-service gost status` 和 `rc-update show default` 核实。若不能确认，请保留程序、管理命令、配置与服务文件，先处理服务状态。
+3. 按 `/etc/gost/socks.pending` 的 `backup` 找到备份。根据 `manifest.json` 核对每个原文件的 SHA256、原权限和位置。`null` 表示该文件先前不存在。新清单中 `gost.binary` 对应 `/usr/local/bin/gost`，`gost` 对应 `/etc/init.d/gost`。若旧首装清单只有一个同名的 `gost` 键，请逐一确认两个路径，不能据此删除文件。轮转时发现旧备份有额外文件或内容与清单不一致，会保留并显示其位置。只恢复对应的托管文件，不要覆盖同目录的其他内容。恢复非空配置时不应保留空账号标记。恢复旧版需配套使用旧服务文件及适用的环境文件。
 4. 确认文件与原状态一致后，systemd 需执行 `systemctl daemon-reload`。将 `socks.pending` 移到私有备份目录留档，再按记录恢复服务和开机设置。首次安装前若没有托管服务，请先确认未留下进程或同名接管文件。恢复后应再次核对监听和账号认证。
 
 ## 验证
@@ -102,6 +106,6 @@ sh -n install_gost_socks5.sh
 python3 -B -m unittest discover -s tests -v
 ```
 
-测试使用 Python 3.7+ 和临时目录，模拟下载、初始化系统和服务状态。GitHub Actions 的 Linux compatibility 支持手动运行四种发行版的入口与隔离测试，无需特权容器。实际开机恢复和长时间运行仍需目标系统实测。
+测试使用 Python 3.7+ 和临时目录，模拟下载、初始化系统和服务状态。GitHub Actions 的 Linux compatibility 在 `feat/socks5-manager` 分支更新脚本、测试或工作流时运行，保留手动入口。在 Debian 12、Ubuntu 24.04、Alpine 3.22 和 Rocky Linux 9 容器中检查脚本与单元测试。单独的认证任务核验固定版本的 Linux 发行包后，在断开外部网络的非特权容器中运行 GOST。实际开机恢复和长时间运行仍需目标系统实测。
 
-可选的 `python3 -B tests/live_gost.py /path/to/gost` 使用已核验、获准运行的本地程序，临时监听两个 IPv4 回环端口，以示例账号验证真实登录、跨端口隔离、修改和删除。测试不会向外部地址发起代理连接。
+可选的 `python3 -B tests/live_gost.py /path/to/gost` 使用已核验、获准运行的本地程序，临时监听两个 IPv4 回环端口，以示例账号验证登录、跨端口隔离、改密、删除和本机双向转发。测试不会向外部地址发起代理连接。

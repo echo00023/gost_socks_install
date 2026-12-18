@@ -321,7 +321,10 @@ class Service:
         code = run("rc-service", "gost", "status", allowed=(0, 3, 4, 8, 16, 32, 64)).returncode
         if code in (4, 8):
             raise Transition("OpenRC 正在启停服务，请稍后再试。")
-        require(code != 64, "OpenRC 未能监管进程，无法确认停服。")
+        # Only "stopped" (3) is evidence that files can safely be removed.
+        if code not in (0, 3):
+            reason = {16: "未激活", 32: "进程崩溃", 64: "未能监管进程"}.get(code, "状态异常")
+            raise Error("OpenRC {}，无法确认停服。请先停止服务并核实状态。".format(reason))
         return code == 0
 
     def enabled(self):
@@ -457,6 +460,17 @@ def locked():
 
 
 def load(service):
+    try:
+        return load_config(service)
+    except (Error, OSError, ValueError):
+        # A crash may leave an incomplete unit/config/marker set. Make the
+        # recovery record discoverable even when the dashboard cannot render.
+        if (ROOT / "socks.pending").exists():
+            raise Error("上次操作未完成，请检查 /etc/gost/socks.pending，按备份恢复后再试。") from None
+        raise
+
+
+def load_config(service):
     for path in (ROOT, service.path, CONFIG, LEGACY):
         trusted(path)
     unit, raw, env = read_file(service.path), read_file(CONFIG), read_file(LEGACY)
@@ -505,11 +519,14 @@ def backup(changes, migration):
             data = read_file(path, 192 * 1024 * 1024)
             mode = stat.S_IMODE(path.stat().st_mode) if data is not None else 0
             saved[path] = (data, mode)
-            manifest[path.name] = None
+            # The binary and the OpenRC init script are both named "gost".
+            name = "gost.binary" if path == BIN else path.name
+            require(name not in manifest, "备份文件名冲突，未写入变更。")
+            manifest[name] = None
             if data is not None:
-                atomic(stage / path.name, data, 0o600)
-                require((stage / path.name).read_bytes() == data, "备份回读失败。")
-                manifest[path.name] = {"sha256": sha(data), "mode": oct(mode)}
+                atomic(stage / name, data, 0o600)
+                require((stage / name).read_bytes() == data, "备份回读失败。")
+                manifest[name] = {"sha256": sha(data), "mode": oct(mode)}
         raw = json.dumps(manifest, sort_keys=True).encode()
         atomic(stage / "manifest.json", raw, 0o600)
         require((stage / "manifest.json").read_bytes() == raw, "备份清单回读失败。")
@@ -536,7 +553,9 @@ def backup(changes, migration):
             if (listing and {p.name for p in prior.iterdir()} == present | {"manifest.json"}
                     and all(sha(read_file(prior / n)) == listing[n]["sha256"] for n in present)):
                 shutil.rmtree(str(prior))
-        except (OSError, ValueError, Error, TypeError, KeyError, AttributeError):
+        except (OSError, ValueError, Error, TypeError, KeyError, AttributeError, RecursionError):
+            pass
+        if prior.exists():
             print("保留上一份备份", prior)
     return saved, folder
 
@@ -597,17 +616,27 @@ def rollback(service, saved, state, active, enabled, attempted, boot_attempted, 
 
     # Before the first load the unit has never run. Otherwise a stopped process
     # is a strict prerequisite for replacing/removing its files.
-    if attempted or (active and not stopped):
-        try:
+    try:
+        if attempted or (active and not stopped):
             stop_checked(service)
+        elif not first:
+            require(not service.active(), "服务状态已变化。")
+    except (Exception, KeyboardInterrupt) as exc:
+        try:
+            service.boot(False)
+        except (Exception, KeyboardInterrupt):
+            raise Error("无法确认停服或取消自启，保留全部接管文件，请立即核查。") from exc
+        raise Error("未确认停服，已取消自启并保留全部接管文件。") from exc
+    disable_failed = False
+    if attempted or boot_attempted or (not first and enabled):
+        try:
+            service.boot(False)
         except (Exception, KeyboardInterrupt) as exc:
-            try:
-                service.boot(False)
-            except (Exception, KeyboardInterrupt):
-                raise Error("无法确认停服或取消自启，保留全部接管文件，请立即核查。") from exc
-            raise Error("未确认停服，已取消自启并保留全部接管文件。") from exc
-    if boot_attempted or (not first and enabled):
-        service.boot(False)
+            if first:
+                raise Error("已停服但无法确认取消自启，保留全部接管文件，请立即核查开机设置。") from exc
+            # Even when disable fails, a stopped service must not be left
+            # pointing at the rejected configuration on the next boot.
+            disable_failed = True
     changed = [p for p, original in saved.items() if not data_matches(p, *original)]
     for path in changed:
         try:
@@ -616,9 +645,11 @@ def rollback(service, saved, state, active, enabled, attempted, boot_attempted, 
             raise Error("无法恢复 " + str(path) + "，未重新启动。") from exc
     for path, original in saved.items():
         require(data_matches(path, *original), "恢复后的内容或权限不一致 " + str(path))
-    require(load(service) == state, "原配置未恢复，禁止重新启动。")
+    require(load_config(service) == state, "原配置未恢复，禁止重新启动。")
     if service.path in changed:
         service.reload()
+    if disable_failed:
+        raise Error("已停服并核实原文件，取消自启失败，未重新启动。请立即核查开机设置。")
     if not first:
         service.boot(enabled)
         if active:
@@ -630,9 +661,14 @@ def rollback(service, saved, state, active, enabled, attempted, boot_attempted, 
             require(not service.active(), "未恢复到原停止状态。")
 
 
-def apply(service, state, rows):
+def require_idle():
     pending = ROOT / "socks.pending"
-    require(read_file(pending) is None, "上次操作中断，请先按 socks.pending 中的备份位置核对恢复。")
+    require(read_file(pending) is None, "上次操作中断，请先按 socks.pending 中的备份位置核对恢复。记录在 /etc/gost/socks.pending。")
+    return pending
+
+
+def apply(service, state, rows):
+    pending = require_idle()
     kind, old = state
     first, migrate = kind == "new", kind == "legacy"
     if kind == "managed" and rows == old:
@@ -683,17 +719,18 @@ def apply(service, state, rows):
             atomic(path, data, mode)
             if path == BIN:
                 validate_gost(BIN, cfg)
-        require(load(service) == ("managed", rows), "落盘后回读不一致。")
+        require(load_config(service) == ("managed", rows), "落盘后回读不一致。")
         if first or migrate:
             service.reload()
-        boot_attempted = True
-        service.boot(auto)
         if start:
             attempted = True
             service.control("restart" if was_active and not migrate else "start")
             service.verify(rows)
         else:
             require(not service.active(), "服务未按预期停止。")
+        # Never enable a fresh installation until all listeners are ready.
+        boot_attempted = True
+        service.boot(auto)
         pending.unlink()
     except (Exception, KeyboardInterrupt) as exc:
         try:
@@ -701,7 +738,7 @@ def apply(service, state, rows):
             pending.unlink()
         except (Exception, KeyboardInterrupt) as failure:
             detail = str(failure) if isinstance(failure, Error) else "请核对服务、磁盘和权限。"
-            raise Error("回退未完全成功。" + detail + " 备份位置 " + str(recovery)) from None
+            raise Error("回退未完全成功。" + detail + " 请核查自启和 /etc/gost/socks.pending。备份位置 " + str(recovery)) from None
         reason = str(exc) if isinstance(exc, Error) else "写入或校验中断。"
         raise Error(reason + " 已回退。") from None
     if not rows:
@@ -717,8 +754,18 @@ def commit(service, state, rows):
 
 def manage(service, action):
     with locked():
-        if action not in ("stop", "disable"):
-            require(read_file(ROOT / "socks.pending") is None, "上次操作未完成，请先检查备份并恢复。")
+        if read_file(ROOT / "socks.pending") is not None:
+            require(action in ("stop", "disable"), "上次操作未完成，请先检查 /etc/gost/socks.pending 并恢复。")
+            # A partial config cannot be parsed. Only allow containment for
+            # the exact managed unit, never a foreign or untrusted service.
+            trusted(ROOT)
+            trusted(service.path)
+            require(read_file(service.path) == service.template, "无法确认托管服务，请检查 /etc/gost/socks.pending。")
+            if action == "stop":
+                stop_checked(service)
+            else:
+                service.boot(False)
+            return "服务操作完成。"
         kind, rows = load(service)
         require(kind == "managed", "请先安装或迁移。")
         require(rows or action in ("stop", "disable"), "没有账号，请先添加。")
@@ -837,6 +884,8 @@ def dashboard(service, state, strict=False):
             status += "   开机" + ("自启" if service.enabled() else "不启动")
         except Error as exc:
             if strict:
+                if (ROOT / "socks.pending").exists():
+                    raise Error("上次操作未完成，请检查 /etc/gost/socks.pending。" + str(exc)) from None
                 raise
             status = color("33", "状态待确认  " + str(exc))
         if kind == "legacy":
@@ -898,6 +947,7 @@ def menu(service):
                     print(manage(service, action))
                 continue
             require(choice in "1245" and len(choice) == 1, "请选择菜单中的编号。")
+            require_idle()
             if choice == "1" and kind == "legacy":
                 show(rows)
                 print("  保留原有通配监听和账号，可能包含 IPv6。建议迁移后修改旧密码。")
@@ -969,6 +1019,8 @@ def main(argv):
     if cmd in ("start", "stop", "restart", "enable", "disable"):
         print(manage(service, cmd))
         return
+    if cmd not in ("status", "list", "check"):
+        require_idle()
     state = kind, rows = load(service)
     if cmd == "status":
         dashboard(service, state, strict=True)

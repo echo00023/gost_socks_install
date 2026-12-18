@@ -96,11 +96,24 @@ class Adapters(unittest.TestCase):
                 if code in (4, 8):
                     with self.assertRaises(app.Transition):
                         service.active()
-                elif code in (1, 64):
+                elif code in (1, 16, 32, 64):
                     with self.assertRaises(app.Error):
                         service.active()
                 else:
                     self.assertEqual(code == 0, service.active())
+
+    def test_openrc_stop_requires_explicit_stopped(self):
+        service = object.__new__(app.Service)
+        service.name = "OpenRC"
+        for code in (0, 1, 3, 4, 8, 16, 32, 64, 255):
+            responses = [subprocess.CompletedProcess([], rc, b"") for rc in (0, code)]
+            with self.subTest(code=code), mock.patch.object(app.subprocess, "run", side_effect=responses) as run:
+                if code == 3:
+                    app.stop_checked(service)
+                else:
+                    with self.assertRaises(app.Error):
+                        app.stop_checked(service)
+                self.assertEqual(["stop", "status"], [c[0][0][-1] for c in run.call_args_list])
 
     def test_all_listeners_required_in_same_round(self):
         service = object.__new__(app.Service)

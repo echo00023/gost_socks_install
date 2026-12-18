@@ -321,6 +321,144 @@ class Transactions(unittest.TestCase):
         app.CONFIG.write_bytes((previous/"socks5.json").read_bytes())
         self.assertEqual(("managed", ROWS), app.load(self.s))
 
+    def openrc(self):
+        self.s = SimService(self.tmp / "init.d" / "gost", "OpenRC")
+
+    def patch_rc_status(self, code):
+        service = object.__new__(app.Service)
+        service.name = "OpenRC"
+        return (mock.patch.object(self.s, "active", service.active),
+                mock.patch.object(app, "run", return_value=types.SimpleNamespace(returncode=code)))
+
+    def test_unconfirmed_stop_preserves_failed_openrc_install(self):
+        for code in (16, 32):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.s = SimService(root / "init.d" / "gost", "OpenRC")
+                self.s.fail_once = True
+                active, status = self.patch_rc_status(code)
+                with mock.patch.multiple(app, ROOT=root, CONFIG=root/"socks5.json", BIN=root/"gost",
+                                         MANAGER=root/"gost-socks"), active, status, \
+                        self.assertRaisesRegex(app.Error, "未确认停服"):
+                    app.commit(self.s, ("new", {}), ROWS)
+                self.assertIn("stop", self.s.calls)
+                self.assertNotIn("enable", self.s.calls)
+                for p in ("gost", "gost-socks", "init.d/gost", "socks5.json", "socks.pending"):
+                    self.assertTrue((root / p).is_file())
+
+    def test_uncertain_openrc_state_prevents_delete_and_edit_before_writes(self):
+        self.openrc()
+        self.install()
+        self.s.calls.clear()
+        for code in (16, 32):
+            active, status = self.patch_rc_status(code)
+            with self.subTest(code=code), active, status, mock.patch.object(app, "atomic") as write:
+                for rows in ({}, app.change(ROWS, ENTRY[:2], ENTRY[:3] + ("changed",))):
+                    with self.assertRaisesRegex(app.Error, "无法确认停服"):
+                        app.commit(self.s, app.load(self.s), rows)
+                write.assert_not_called()
+                self.assertEqual([], self.s.calls)
+                self.assertTrue(self.s.auto)
+                self.assertEqual(("managed", ROWS), app.load(self.s))
+
+    def test_first_boot_is_enabled_only_after_verification(self):
+        def check(rows):
+            self.assertTrue(self.s.running)
+            self.assertFalse(self.s.auto)
+            self.assertEqual(ROWS, rows)
+            raise app.Error("failed handshake")
+
+        with mock.patch.object(self.s, "verify", side_effect=check) as verify, \
+                self.assertRaisesRegex(app.Error, "已回退"):
+            app.commit(self.s, ("new", {}), ROWS)
+        verify.assert_called_once_with(ROWS)
+        self.assertFalse(self.s.auto or self.s.running)
+        self.assertNotIn("enable", self.s.calls)
+        self.assertEqual(("new", {}), app.load(self.s))
+
+    def test_first_boot_partial_failure_keeps_control(self):
+        def fault(on):
+            if on:
+                self.s.auto = True
+            raise app.Error("boot setting unknown")
+
+        with mock.patch.object(self.s, "boot", side_effect=fault), \
+                self.assertRaisesRegex(app.Error, "无法确认取消自启"):
+            app.commit(self.s, ("new", {}), ROWS)
+        self.assertFalse(self.s.running)
+        self.assertTrue(self.s.auto)
+        self.assertEqual(("managed", ROWS), app.load(self.s))
+        for p in (app.BIN, app.MANAGER, self.s.path, app.CONFIG, app.ROOT / "socks.pending"):
+            self.assertTrue(p.is_file())
+
+    def test_disable_failure_still_restores_old_bytes_without_starting(self):
+        self.install()
+        self.s.calls.clear()
+        self.s.fail_once = True
+        old = app.CONFIG.read_bytes()
+        new = app.change(ROWS, ENTRY[:2], ENTRY[:3] + ("rejected",))
+        with mock.patch.object(self.s, "boot", side_effect=app.Error("disable failed")), \
+                self.assertRaisesRegex(app.Error, "取消自启失败.*socks.pending"):
+            app.commit(self.s, app.load(self.s), new)
+        self.assertEqual(old, app.CONFIG.read_bytes())
+        self.assertEqual(old, (self.tmp/"socks-previous"/"socks5.json").read_bytes())
+        self.assertTrue((self.tmp/"socks.pending").exists())
+        self.assertEqual(["restart", "stop"], self.s.calls)
+        self.assertFalse(self.s.running)
+        self.assertTrue(self.s.auto)
+
+    def test_interrupted_config_reports_journal_and_allows_containment(self):
+        self.install()
+        pending = self.tmp / "socks.pending"
+        pending.write_bytes(b"{}")
+        for mode in ("unit-only", "empty-no-marker"):
+            if mode == "unit-only":
+                app.CONFIG.unlink()
+            else:
+                app.CONFIG.write_bytes(b"")
+            with self.subTest(mode=mode), mock.patch.object(app, "ask") as prompt:
+                with self.assertRaisesRegex(app.Error, "/etc/gost/socks.pending"):
+                    app.menu(self.s)
+                prompt.assert_not_called()
+                with self.assertRaisesRegex(app.Error, "socks.pending"):
+                    app.commit(self.s, ("managed", ROWS), {})
+                for action in ("start", "restart", "enable"):
+                    with self.assertRaisesRegex(app.Error, "socks.pending"):
+                        app.manage(self.s, action)
+                self.s.running = self.s.auto = True
+                app.manage(self.s, "stop")
+                app.manage(self.s, "disable")
+                self.assertFalse(self.s.running or self.s.auto)
+                self.assertEqual(b"{}", pending.read_bytes())
+        self.s.path.write_bytes(b"other unit")
+        self.s.calls.clear()
+        for action in ("stop", "disable"):
+            with self.assertRaisesRegex(app.Error, "无法确认托管服务"):
+                app.manage(self.s, action)
+        self.assertEqual([], self.s.calls)
+
+    def test_openrc_manifest_distinguishes_binary_and_service(self):
+        self.openrc()
+        self.install()
+        previous = self.tmp / "socks-previous"
+        manifest = json.loads((previous / "manifest.json").read_bytes())
+        self.assertEqual({"gost.binary", "gost", "gost-socks", "socks5.json", "socks5.empty"}, set(manifest))
+        self.assertTrue(all(item is None for item in manifest.values()))
+        saved, folder = app.backup([app.BIN, self.s.path], False)
+        for key, path in (("gost.binary", app.BIN), ("gost", self.s.path)):
+            self.assertEqual(path.read_bytes(), (folder / key).read_bytes())
+            self.assertEqual(path.read_bytes(), saved[path][0])
+
+    def test_edited_backup_is_preserved_and_reported(self):
+        self.install()
+        extra = self.tmp/"socks-previous"/"extra"
+        extra.write_bytes(b"preserve")
+        with contextlib.redirect_stdout(io.StringIO()) as screen:
+            app.commit(self.s, app.load(self.s), {})
+        previous, = self.tmp.glob(".snapshot-*.previous")
+        self.assertIn(str(previous), screen.getvalue())
+        self.assertEqual(b"preserve", (previous/"extra").read_bytes())
+
     def test_start_limit_only_reset_after_restore(self):
         self.install()
         previous = app.CONFIG.read_bytes()
