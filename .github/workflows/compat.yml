@@ -3,7 +3,7 @@ name: Linux compatibility
 on:
   workflow_dispatch:
   push:
-    branches: [feat/socks5-manager]
+    branches: [main, feat/socks5-manager]
     paths:
       - install_gost_socks5.sh
       - tests/**
@@ -43,6 +43,7 @@ jobs:
             fi
             sh -n install_gost_socks5.sh
             sh install_gost_socks5.sh --version
+            sh -s -- --version < install_gost_socks5.sh
             sh install_gost_socks5.sh --help
             python3 -B -m unittest discover -s tests -v
           '
