@@ -94,7 +94,8 @@ class Data(unittest.TestCase):
 
     def test_legacy(self):
         url = ("socks5://user:" + quote(ENTRY[-1], safe="") + "@:22026").encode()
-        expected = {ENTRY[:2]: ("0.0.0.0", ENTRY[-1])}
+        expected = {ENTRY[:2]: ("*", ENTRY[-1])}
+        self.assertEqual(app.encode(expected)["services"][0]["addr"], ":22026")
         env = b"GOST_LISTEN_URL=" + url + b"\n"
         self.assertEqual(expected, app.legacy_rows(V1_UNIT, env))
         self.assertEqual(expected, app.legacy_rows(V1_RC.replace(b"URL", url), None))
@@ -164,6 +165,11 @@ class SimService:
 
     def reload(self):
         self.calls.append("reload")
+
+    def property(self, key):
+        if key == "Result":
+            return b"success"
+        raise AssertionError(key)
 
     def boot(self, on):
         self.auto = on
@@ -251,6 +257,142 @@ class Transactions(unittest.TestCase):
         self.assertFalse(self.s.running)
         self.assertTrue(self.s.auto)
 
+    def test_failed_manual_start_stops_new_process(self):
+        self.install()
+        app.manage(self.s, "stop")
+        for verb in ("start", "restart"):
+            self.s.fail_once = True
+            with self.assertRaisesRegex(app.Error, "已停止"):
+                app.manage(self.s, verb)
+            self.assertFalse(self.s.running)
+            self.assertTrue(self.s.auto)
+
+    def test_failed_old_config_restore_never_starts_new_config(self):
+        self.install()
+        previous = app.CONFIG.read_bytes()
+        fail = app.atomic
+        new = app.change(ROWS, ENTRY[:2], ENTRY[:3] + ("new",))
+
+        def fault(path, data, mode):
+            if path == app.CONFIG and data == previous:
+                raise OSError("disk full")
+            fail(path, data, mode)
+
+        self.s.fail_once = True
+        self.s.calls.clear()
+        with mock.patch.object(app, "atomic", side_effect=fault), self.assertRaisesRegex(app.Error, "无法恢复"):
+            app.commit(self.s, app.load(self.s), new)
+        self.assertFalse(self.s.running or self.s.auto)
+        self.assertNotIn("start", self.s.calls)
+        self.assertEqual((app.ROOT/"socks-previous"/app.CONFIG.name).read_bytes(), previous)
+        self.assertTrue((app.ROOT/"socks.pending").exists())
+        with self.assertRaises(app.Error):
+            app.manage(self.s, "start")
+        with self.assertRaises(app.Error):
+            app.commit(self.s, app.load(self.s), ROWS)
+
+    def test_first_stop_failure_keeps_management_files(self):
+        control = self.s.control
+
+        def fault(verb):
+            if verb == "stop":
+                raise app.Error("stop failed")
+            control(verb)
+
+        self.s.fail_once = True
+        with mock.patch.object(self.s, "control", side_effect=fault), self.assertRaisesRegex(app.Error, "停服"):
+            app.commit(self.s, app.load(self.s), ROWS)
+        self.assertTrue(self.s.running)
+        self.assertFalse(self.s.auto)
+        for p in (app.MANAGER, app.CONFIG, app.BIN, self.s.path, app.ROOT/"socks.pending"):
+            self.assertTrue(p.exists())
+
+    def test_empty_marker_rotates_with_config(self):
+        self.install()
+        app.commit(self.s, app.load(self.s), {})
+        app.commit(self.s, app.load(self.s), ROWS)
+        previous = app.ROOT / "socks-previous"
+        self.assertTrue((previous/"socks5.empty").exists())
+        second = app.change(ROWS, ENTRY[:2], ENTRY[:3] + ("changed",))
+        app.commit(self.s, app.load(self.s), second)
+        self.assertFalse((previous/"socks5.empty").exists())
+        manifest = json.loads((previous/"manifest.json").read_bytes())
+        self.assertIsNone(manifest["socks5.empty"])
+        app.CONFIG.write_bytes((previous/"socks5.json").read_bytes())
+        self.assertEqual(("managed", ROWS), app.load(self.s))
+
+    def test_start_limit_only_reset_after_restore(self):
+        self.install()
+        previous = app.CONFIG.read_bytes()
+        new = app.change(ROWS, ENTRY[:2], ENTRY[:3] + ("updated",))
+        self.s.fail_once = True
+
+        def reset(*args):
+            self.assertEqual(args, ("systemctl", "reset-failed", "gost.service"))
+            self.assertEqual(previous, app.CONFIG.read_bytes())
+            self.assertFalse(self.s.running)
+
+        with mock.patch.object(self.s, "property", return_value=b"start-limit-hit"), \
+                mock.patch.object(app, "run", side_effect=reset) as call, \
+                self.assertRaisesRegex(app.Error, "已回退"):
+            app.commit(self.s, app.load(self.s), new)
+        self.assertEqual(1, call.call_count)
+        self.assertTrue(self.s.running and self.s.auto)
+
+    def test_first_write_failure_before_reload_never_stops(self):
+        real = app.atomic
+
+        def fault(path, data, mode):
+            if path == app.CONFIG and data:
+                raise OSError("disk error")
+            real(path, data, mode)
+
+        with mock.patch.object(app, "atomic", side_effect=fault), self.assertRaisesRegex(app.Error, "已回退"):
+            app.commit(self.s, app.load(self.s), ROWS)
+        self.assertNotIn("stop", self.s.calls)
+        self.assertEqual(("new", {}), app.load(self.s))
+
+    def test_pre_write_error_preserves_working_process(self):
+        self.install()
+        real = app.atomic
+        self.s.calls.clear()
+
+        def fault(path, data, mode):
+            if path == app.CONFIG:
+                raise OSError("read-only filesystem")
+            real(path, data, mode)
+
+        new = app.change(ROWS, ENTRY[:2], ENTRY[:3] + ("updated",))
+        with mock.patch.object(app, "atomic", side_effect=fault), self.assertRaisesRegex(app.Error, "已回退"):
+            app.commit(self.s, app.load(self.s), new)
+        self.assertEqual([], self.s.calls)
+        self.assertEqual(("managed", ROWS), app.load(self.s))
+
+    def test_incomplete_snapshot_cannot_replace_good_backup(self):
+        self.install()
+        app.commit(self.s, app.load(self.s), {})
+        last = app.ROOT/"socks-previous"/"socks5.json"
+        before = last.read_bytes()
+        original = app.atomic
+
+        def fault(path, data, mode):
+            if path.name == "manifest.json":
+                raise OSError("disk full")
+            original(path, data, mode)
+
+        with mock.patch.object(app, "atomic", side_effect=fault), self.assertRaises(OSError):
+            app.commit(self.s, app.load(self.s), ROWS)
+        self.assertEqual(before, last.read_bytes())
+        self.assertEqual(("managed", {}), app.load(self.s))
+
+    def test_menu_no_implicit_install(self):
+        with mock.patch.object(app, "ask", side_effect=["2", "6", "7", "9", "0"]), \
+                contextlib.redirect_stdout(io.StringIO()) as screen:
+            app.menu(self.s)
+        self.fetch.assert_not_called()
+        for msg in ("先选择 1 安装", "没有可检查", "服务菜单"):
+            self.assertIn(msg, screen.getvalue())
+
     def test_empty_config_is_not_deletion(self):
         self.install()
         app.CONFIG.write_bytes(b"")
@@ -277,7 +419,7 @@ class Transactions(unittest.TestCase):
         self.s.running = self.s.auto = True
         state = app.load(self.s)
         app.commit(self.s, state, state[1])
-        self.assertEqual(("managed", {(5000, "alex"): ("0.0.0.0", "p@&")}), app.load(self.s))
+        self.assertEqual(("managed", {(5000, "alex"): ("*", "p@&")}), app.load(self.s))
         self.assertEqual(V1_UNIT, (app.ROOT/"socks-v1-backup"/self.s.path.name).read_bytes())
         self.assertFalse(app.LEGACY.exists())
         self.fetch.assert_not_called()

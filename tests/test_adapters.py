@@ -21,10 +21,10 @@ class Adapters(unittest.TestCase):
                 action = args[1]
                 if action != "daemon-reload":
                     self.assertEqual(args[-1], "gost.service")
-                if action == "is-active":
-                    code = 0 if state["running"] else 3
-                if action == "is-enabled":
-                    code = 0 if state["boot"] else 1
+                if action == "show":
+                    values = {"ActiveState": "active" if state["running"] else "inactive",
+                              "UnitFileState": "enabled" if state["boot"] else "disabled"}
+                    output = ("LoadState=loaded\n{}={}\n".format(args[-2], values[args[-2]])).encode()
             elif args[0] == "rc-service":
                 self.assertEqual(args[1], "gost")
                 action = args[2]
@@ -70,6 +70,52 @@ class Adapters(unittest.TestCase):
     def test_missing_init(self):
         with mock.patch.object(Path, "is_dir", return_value=False), self.assertRaises(app.Error):
             app.Service()
+
+    def test_systemd_status_errors_are_not_disabled_or_stopped(self):
+        service = object.__new__(app.Service)
+        service.name = "systemd"
+        for arg, value in (("ActiveState", b"inactive"), ("UnitFileState", b"disabled")):
+            fn = service.active if arg == "ActiveState" else service.enabled
+            for code, loaded in ((1, b"loaded"), (4, b"not-found"), (0, b"not-found"), (0, b"error")):
+                output = b"LoadState=" + loaded + b"\n" + arg.encode() + b"=" + value
+                with mock.patch.object(app.subprocess, "run",
+                                       return_value=subprocess.CompletedProcess([], code, output)), \
+                        self.assertRaises(app.Error):
+                    fn()
+        for value in (b"", b"LoadState=loaded\nUnitFileState=unknown\n"):
+            with mock.patch.object(app.subprocess, "run",
+                                   return_value=subprocess.CompletedProcess([], 0, value)), \
+                    self.assertRaises(app.Error):
+                service.boot(False)
+
+    def test_openrc_state_codes(self):
+        service = object.__new__(app.Service)
+        service.name = "OpenRC"
+        for code in (0, 1, 3, 4, 8, 16, 32, 64):
+            with mock.patch.object(app.subprocess, "run", return_value=subprocess.CompletedProcess([], code, b"")):
+                if code in (4, 8):
+                    with self.assertRaises(app.Transition):
+                        service.active()
+                elif code in (1, 64):
+                    with self.assertRaises(app.Error):
+                        service.active()
+                else:
+                    self.assertEqual(code == 0, service.active())
+
+    def test_all_listeners_required_in_same_round(self):
+        service = object.__new__(app.Service)
+        service.active = lambda: True
+        second = app.change(ROWS, new=(22027, "second", "127.0.0.1", "sample"))
+        now = [0]
+
+        def tick(n):
+            now[0] += n
+
+        with mock.patch.object(app.time, "sleep", side_effect=tick), \
+                mock.patch.object(app.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(app, "handshake", side_effect=lambda ip, port: (now[0] < 0.2) == (port == 22026)), \
+                self.assertRaises(app.Error):
+            service.verify(second)
 
     def test_screen(self):
         service = SimService(None)

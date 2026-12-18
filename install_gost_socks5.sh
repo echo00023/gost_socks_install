@@ -89,6 +89,10 @@ class Error(Exception):
     pass
 
 
+class Transition(Error):
+    """A service changing state is neither confirmed running nor stopped."""
+
+
 def require(ok, message):
     if not ok:
         raise Error(message)
@@ -111,6 +115,8 @@ def port(value):
 
 
 def address(value):
+    if value == "*":
+        return value  # Preserve v1's unspecified listener, not just IPv4.
     try:
         require(isinstance(value, str) and "%" not in value, "请输入本机 IP 地址。")
         return str(ipaddress.ip_address(value))
@@ -155,7 +161,7 @@ def encode(rows):
     cfg = {"services": [], "authers": [], "log": {"level": "warn"}}
     for p, (ip, users) in groups.items():
         name = "users-" + str(p)
-        cfg["services"].append({"name": "socks-" + str(p), "addr": endpoint(ip, p),
+        cfg["services"].append({"name": "socks-" + str(p), "addr": endpoint("" if ip == "*" else ip, p),
                                 "handler": {"type": "socks5", "auther": name},
                                 "listener": {"type": "tcp"}})
         cfg["authers"].append({"name": name, "auths": users})
@@ -175,7 +181,7 @@ def decode(raw):
         rows = {}
         for service, group in zip(data["services"], data["authers"]):
             host, n = service["addr"].rsplit(":", 1)
-            p, ip = port(n), address(host.strip("[]"))
+            p, ip = port(n), address(host.strip("[]") if host else "*")
             for item in group["auths"]:
                 key = (p, credential(item["username"], "账号"))
                 require(key not in rows, "检测到重复账号。")
@@ -226,7 +232,7 @@ def legacy_rows(unit, env):
     m = re.fullmatch(r"socks5://([\w.%~-]+):([\w.%~-]+)@:([0-9]+)", url, re.ASCII)
     require(m and not re.search("%(?![0-9A-Fa-f]{2})", url), "旧配置格式异常，未执行迁移。")
     user, password = (urllib.parse.unquote(s, errors="strict") for s in m.group(1, 2))
-    return change({}, new=(m[3], user, "0.0.0.0", password))
+    return change({}, new=(m[3], user, "*", password))
 
 
 SYSTEMD_UNIT = b"""[Unit]
@@ -296,14 +302,33 @@ class Service:
         else:
             raise Error("没有运行中的 systemd 或 OpenRC，不能在此环境管理常驻服务。")
 
+    def property(self, key):
+        # is-enabled and is-active can return the same exit code for different
+        # states and failures. Require a loaded unit and a named value.
+        out = run("systemctl", "show", "-p", "LoadState", "-p", key, "gost.service").stdout
+        fields = dict(line.split(b"=", 1) for line in out.splitlines() if b"=" in line)
+        value = fields.get(key.encode())
+        require(fields.get(b"LoadState") == b"loaded" and value, "无法确认 gost.service 已加载及其状态。")
+        return value
+
     def active(self):
         if self.name == "systemd":
-            return run("systemctl", "is-active", "--quiet", "gost.service", allowed=(0, 3, 4)).returncode == 0
-        return run("rc-service", "gost", "status", allowed=(0, 1, 3, 8, 32)).returncode == 0
+            state = self.property("ActiveState")
+            if state in (b"activating", b"deactivating", b"reloading", b"refreshing"):
+                raise Transition("服务正在切换状态，请稍后再试。")
+            require(state in (b"active", b"inactive", b"failed"), "无法确认服务运行状态。")
+            return state == b"active"
+        code = run("rc-service", "gost", "status", allowed=(0, 3, 4, 8, 16, 32, 64)).returncode
+        if code in (4, 8):
+            raise Transition("OpenRC 正在启停服务，请稍后再试。")
+        require(code != 64, "OpenRC 未能监管进程，无法确认停服。")
+        return code == 0
 
     def enabled(self):
         if self.name == "systemd":
-            return run("systemctl", "is-enabled", "--quiet", "gost.service", allowed=(0, 1, 4)).returncode == 0
+            state = self.property("UnitFileState")
+            require(state in (b"enabled", b"disabled"), "无法确认服务的开机设置，已停止操作。")
+            return state == b"enabled"
         return any(line.split(b"|")[0].strip() == b"gost"
                    for line in run("rc-update", "show", "default").stdout.splitlines())
 
@@ -313,7 +338,7 @@ class Service:
                 run("systemctl", "enable" if enable else "disable", "gost.service")
             else:
                 run("rc-update", "add" if enable else "del", "gost", "default")
-            require(self.enabled() == enable, "开机启动设置回读不一致。")
+        require(self.enabled() == enable, "开机启动设置回读不一致。")
 
     def reload(self):
         if self.name == "systemd":
@@ -327,17 +352,17 @@ class Service:
 
     def verify(self, rows):
         deadline = time.monotonic() + 10
-        pending = listeners(rows)
-        while pending and time.monotonic() < deadline:
-            if self.active():
-                for p, ip in list(pending.items()):
-                    if time.monotonic() >= deadline:
-                        break
-                    if handshake(ip, p):
-                        del pending[p]
-            if pending:
-                time.sleep(0.2)
-        require(not pending and self.active(), "服务启动或 SOCKS5 认证协商检查失败。")
+        targets = listeners(rows)
+        while targets and time.monotonic() < deadline:
+            try:
+                # A port that was healthy in a previous round might now be down.
+                if (self.active() and all(time.monotonic() < deadline and handshake(ip, p)
+                                          for p, ip in targets.items()) and self.active()):
+                    return
+            except Transition:
+                pass
+            time.sleep(0.2)
+        raise Error("服务启动或 SOCKS5 认证协商检查失败。")
 
 
 def listeners(rows):
@@ -346,7 +371,7 @@ def listeners(rows):
 
 def handshake(ip, number):
     # Ask for RFC 1929. Never send credentials to an unidentified listening process.
-    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(ip, ip)
+    host = {"*": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(ip, ip)
     try:
         with socket.create_connection((host, number), timeout=0.45) as sock:
             sock.sendall(b"\x05\x01\x02")
@@ -363,7 +388,7 @@ def preflight(previous, rows):
             continue  # A managed listener keeps its port until we switch.
         try:
             with socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET) as s:
-                s.bind((ip, p))
+                s.bind(("" if ip == "*" else ip, p))
         except OSError:
             raise Error("{} 无法绑定，请检查地址和端口占用。".format(endpoint(ip, p))) from None
 
@@ -469,19 +494,58 @@ def validate_gost(exe, cfg):
 def backup(changes, migration):
     folder = ROOT / ("socks-v1-backup" if migration else "socks-previous")
     trusted(folder)
-    if migration and folder.exists():
-        # Keep recovery evidence if the previous migration was rolled back.
-        folder = Path(tempfile.mkdtemp(dir=str(ROOT), prefix="socks-v1-backup-"))
-    folder.mkdir(mode=0o700, exist_ok=True)
-    os.chmod(str(folder), 0o700)
+    # Build the entire snapshot before retiring its predecessor. Never mix
+    # config and empty markers from different transactions.
+    stage = Path(tempfile.mkdtemp(dir=str(ROOT), prefix=".snapshot-"))
     saved = {}
-    for path in changes:
-        data = read_file(path, 192 * 1024 * 1024)
-        mode = stat.S_IMODE(path.stat().st_mode) if data is not None else 0
-        saved[path] = (data, mode)
-        if data is not None:
-            atomic(folder / path.name, data, 0o600)
-    return saved
+    manifest = {}
+    prior = stage.with_name(stage.name + ".previous")
+    try:
+        for path in changes:
+            data = read_file(path, 192 * 1024 * 1024)
+            mode = stat.S_IMODE(path.stat().st_mode) if data is not None else 0
+            saved[path] = (data, mode)
+            manifest[path.name] = None
+            if data is not None:
+                atomic(stage / path.name, data, 0o600)
+                require((stage / path.name).read_bytes() == data, "备份回读失败。")
+                manifest[path.name] = {"sha256": sha(data), "mode": oct(mode)}
+        raw = json.dumps(manifest, sort_keys=True).encode()
+        atomic(stage / "manifest.json", raw, 0o600)
+        require((stage / "manifest.json").read_bytes() == raw, "备份清单回读失败。")
+        if folder.exists():
+            require(folder.is_dir(), "备份路径异常。")
+            if migration:
+                folder = ROOT / ("socks-v1-backup-" + stage.name[10:])
+            else:
+                folder.rename(prior)
+        try:
+            stage.rename(folder)
+        except BaseException:
+            if prior.exists() and not folder.exists():
+                prior.rename(folder)
+            raise
+    finally:
+        if stage.exists():
+            shutil.rmtree(str(stage))
+    if prior.exists():
+        # Leave unfamiliar or edited backups intact rather than deleting them.
+        try:
+            listing = json.loads(read_file(prior / "manifest.json") or b"{}")
+            present = {name for name, meta in listing.items() if meta is not None}
+            if (listing and {p.name for p in prior.iterdir()} == present | {"manifest.json"}
+                    and all(sha(read_file(prior / n)) == listing[n]["sha256"] for n in present)):
+                shutil.rmtree(str(prior))
+        except (OSError, ValueError, Error, TypeError, KeyError, AttributeError):
+            print("保留上一份备份", prior)
+    return saved, folder
+
+
+def make_bin_dir(directory):
+    if not directory.exists():
+        make_bin_dir(directory.parent)
+        directory.mkdir(mode=0o755)
+        directory.chmod(0o755)  # Override the installer's private umask only for new shared dirs.
 
 
 def check_new(service):
@@ -493,32 +557,82 @@ def check_new(service):
         require(state.stdout.strip() == b"LoadState=not-found", "检测到其他 gost 服务。")
 
 
-def rollback(service, saved, old, active, enabled, first):
-    problems = []
+def stop_checked(service):
+    service.control("stop")
+    require(not service.active(), "无法确认服务已停止。")
 
-    def attempt(fn, *args):
+
+def start_checked(service, rows, verb="start"):
+    try:
+        service.control(verb)
+        service.verify(rows)
+    except (Exception, KeyboardInterrupt) as exc:
         try:
-            fn(*args)
+            stop_checked(service)
         except (Exception, KeyboardInterrupt):
-            problems.append(fn.__name__)
+            raise Error("启动检查失败且无法确认已停止，请立即核查服务。") from exc
+        raise Error("启动检查失败，服务已停止。") from exc
 
-    if service.path.exists():
-        attempt(service.control, "stop")
-        if first:
-            attempt(service.boot, False)
-    for path, (data, mode) in saved.items():
-        attempt(atomic, path, data, mode)
-    if service.path in saved:
-        attempt(service.reload)
+
+def data_matches(path, data, mode):
+    if read_file(path, 192 * 1024 * 1024) != data:
+        return False
+    return data is None or os.name != "posix" or stat.S_IMODE(path.stat().st_mode) == mode
+
+
+def rollback(service, saved, state, active, enabled, attempted, boot_attempted, stopped):
+    kind, old = state
+    first = kind == "new"
+    if not (attempted or boot_attempted or stopped):
+        if all(data_matches(p, *original) for p, original in saved.items()):
+            if not first:
+                require(service.active() == active and service.enabled() == enabled, "原服务状态发生变化。")
+            return
+    limited = False
+    if attempted and active and service.name == "systemd":
+        try:
+            limited = service.property("Result") == b"start-limit-hit"
+        except Error:
+            pass
+
+    # Before the first load the unit has never run. Otherwise a stopped process
+    # is a strict prerequisite for replacing/removing its files.
+    if attempted or (active and not stopped):
+        try:
+            stop_checked(service)
+        except (Exception, KeyboardInterrupt) as exc:
+            try:
+                service.boot(False)
+            except (Exception, KeyboardInterrupt):
+                raise Error("无法确认停服或取消自启，保留全部接管文件，请立即核查。") from exc
+            raise Error("未确认停服，已取消自启并保留全部接管文件。") from exc
+    if boot_attempted or (not first and enabled):
+        service.boot(False)
+    changed = [p for p, original in saved.items() if not data_matches(p, *original)]
+    for path in changed:
+        try:
+            atomic(path, *saved[path])
+        except (Exception, KeyboardInterrupt) as exc:
+            raise Error("无法恢复 " + str(path) + "，未重新启动。") from exc
+    for path, original in saved.items():
+        require(data_matches(path, *original), "恢复后的内容或权限不一致 " + str(path))
+    require(load(service) == state, "原配置未恢复，禁止重新启动。")
+    if service.path in changed:
+        service.reload()
     if not first:
-        attempt(service.boot, enabled)
+        service.boot(enabled)
         if active:
-            attempt(service.control, "start")
-            attempt(service.verify, old)
-    require(not problems, "变更失败，回退未完全成功。请检查服务和 /etc/gost 下的备份。")
+            if limited:
+                # Only reset the affected unit once after verifying the old state.
+                run("systemctl", "reset-failed", "gost.service")
+            start_checked(service, old)
+        else:
+            require(not service.active(), "未恢复到原停止状态。")
 
 
 def apply(service, state, rows):
+    pending = ROOT / "socks.pending"
+    require(read_file(pending) is None, "上次操作中断，请先按 socks.pending 中的备份位置核对恢复。")
     kind, old = state
     first, migrate = kind == "new", kind == "legacy"
     if kind == "managed" and rows == old:
@@ -548,20 +662,23 @@ def apply(service, state, rows):
         if migrate and service.name == "systemd":
             changes[LEGACY] = (None, 0)
     changes[CONFIG] = (cfg, 0o600)
-    if not rows or (kind == "managed" and not old):
-        changes[ROOT / "socks5.empty"] = (None if rows else b"no-accounts\n", 0o600)
+    changes[ROOT / "socks5.empty"] = (None if rows else b"no-accounts\n", 0o600)
     for path in changes:
         if not path.parent.is_dir():
-            path.parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+            make_bin_dir(path.parent)
+        trusted(path.parent)
     if rows and not first:
         validate_gost(BIN, cfg)
-    saved = backup(changes, migrate)
+    saved, recovery = backup(changes, migrate)
     start = bool(rows) and (was_active or first or not old)
     auto = bool(rows) and (was_enabled or first or not old)
+    attempted = boot_attempted = stopped = False
+    journal = {"backup": recovery.name, "previous": kind, "active": was_active, "enabled": was_enabled}
+    atomic(pending, json.dumps(journal, sort_keys=True).encode(), 0o600)
     try:
         if was_active and (migrate or not rows):
-            service.control("stop")
-            require(not service.active(), "停止旧服务失败。")
+            stop_checked(service)
+            stopped = True
         for path, (data, mode) in changes.items():
             atomic(path, data, mode)
             if path == BIN:
@@ -569,14 +686,22 @@ def apply(service, state, rows):
         require(load(service) == ("managed", rows), "落盘后回读不一致。")
         if first or migrate:
             service.reload()
+        boot_attempted = True
         service.boot(auto)
         if start:
+            attempted = True
             service.control("restart" if was_active and not migrate else "start")
             service.verify(rows)
         else:
             require(not service.active(), "服务未按预期停止。")
+        pending.unlink()
     except (Exception, KeyboardInterrupt) as exc:
-        rollback(service, saved, old, was_active, was_enabled, first)
+        try:
+            rollback(service, saved, state, was_active, was_enabled, attempted, boot_attempted, stopped)
+            pending.unlink()
+        except (Exception, KeyboardInterrupt) as failure:
+            detail = str(failure) if isinstance(failure, Error) else "请核对服务、磁盘和权限。"
+            raise Error("回退未完全成功。" + detail + " 备份位置 " + str(recovery)) from None
         reason = str(exc) if isinstance(exc, Error) else "写入或校验中断。"
         raise Error(reason + " 已回退。") from None
     if not rows:
@@ -592,6 +717,8 @@ def commit(service, state, rows):
 
 def manage(service, action):
     with locked():
+        if action not in ("stop", "disable"):
+            require(read_file(ROOT / "socks.pending") is None, "上次操作未完成，请先检查备份并恢复。")
         kind, rows = load(service)
         require(kind == "managed", "请先安装或迁移。")
         require(rows or action in ("stop", "disable"), "没有账号，请先添加。")
@@ -600,12 +727,24 @@ def manage(service, action):
             require(BIN.is_file(), "原版 GOST 文件缺失。")
         if action in ("enable", "disable"):
             service.boot(action == "enable")
+        elif action == "stop":
+            stop_checked(service)
         else:
-            service.control(action)
-            if action == "stop":
-                require(not service.active(), "服务尚未停止。")
-            else:
+            was_active = service.active()
+            if action == "start" and was_active:
                 service.verify(rows)
+                return "服务已在运行，认证协商正常。"
+            if was_active:
+                try:
+                    service.control("restart")
+                    service.verify(rows)
+                except (Exception, KeyboardInterrupt) as exc:
+                    stop_checked(service)
+                    require(load(service) == (kind, rows), "配置已变化，服务已停止。")
+                    start_checked(service, rows)
+                    raise Error("重启检查失败，已重新启动并核实原配置。") from exc
+            else:
+                start_checked(service, rows)
     return "服务操作完成。"
 
 
@@ -675,7 +814,7 @@ def updated(rows, old, interactive):
             password = supplied
     require(password is not None, "请设置 SOCKS_PASS_FILE 或 SOCKS_PASS。")
     result = change(rows, old, (number, user, ip, password))
-    if not ipaddress.ip_address(ip).is_loopback:
+    if ip == "*" or not ipaddress.ip_address(ip).is_loopback:
         print("  ! 此地址允许非本机连接，请用防火墙限定客户端。")
     if interactive:
         print("  保存目标  {}   {}".format(endpoint(ip, number), user))
@@ -688,13 +827,18 @@ def color(code, text):
     return text
 
 
-def dashboard(service, state):
+def dashboard(service, state, strict=False):
     kind, rows = state
     if kind == "new":
         status = color("33", "尚未安装")
     else:
-        status = color("32", "运行中") if service.active() else color("33", "已停止")
-        status += "   开机" + ("自启" if service.enabled() else "不启动")
+        try:
+            status = color("32", "运行中") if service.active() else color("33", "已停止")
+            status += "   开机" + ("自启" if service.enabled() else "不启动")
+        except Error as exc:
+            if strict:
+                raise
+            status = color("33", "状态待确认  " + str(exc))
         if kind == "legacy":
             status += "   " + color("33", "旧版待迁移")
     columns = shutil.get_terminal_size((80, 24)).columns
@@ -704,6 +848,8 @@ def dashboard(service, state):
     print(rule)
     print("  {}   {}".format(service.name, status))
     print("  {} 个监听端口   {} 个账号".format(len(listeners(rows)), len(rows)))
+    if (ROOT / "socks.pending").exists():
+        print(color("33", "  上次操作未完成，请检查 /etc/gost/socks.pending。"))
     print(rule)
 
 
@@ -736,23 +882,29 @@ def menu(service):
                 show(rows, ask("按账号、IP 或端口查询，回车列出全部"))
                 continue
             if choice == "6":
+                require(rows, "没有可检查的账号。")
                 for p, ip in sorted(listeners(rows).items()):
                     print(" ", endpoint(ip, p), "需要账号认证" if handshake(ip, p) else "未就绪")
                 continue
             if choice == "7":
                 print("  1 启动  2 停止  3 重启  4 开机自启  5 取消自启  0 返回")
+                option = ask("选择")
+                if option in ("", "0"):
+                    continue
                 action = {"1": "start", "2": "stop", "3": "restart",
-                          "4": "enable", "5": "disable"}.get(ask("选择"))
-                if action and confirmed("确认执行"):
+                          "4": "enable", "5": "disable"}.get(option)
+                require(action, "请选择服务菜单中的编号。")
+                if confirmed("确认执行"):
                     print(manage(service, action))
                 continue
             require(choice in "1245" and len(choice) == 1, "请选择菜单中的编号。")
             if choice == "1" and kind == "legacy":
                 show(rows)
-                print("  保留旧版全网监听与账号，备份原配置。建议迁移后修改旧密码。")
+                print("  保留原有通配监听和账号，可能包含 IPv6。建议迁移后修改旧密码。")
                 candidate = rows
             elif choice in ("1", "2"):
                 require(kind != "legacy", "请先选择 1 迁移旧配置。")
+                require(choice != "2" or kind == "managed", "请先选择 1 安装。")
                 require(choice != "1" or kind == "new", "已经安装，请选择 2 新增账号。")
                 candidate = updated(rows, None, True)
             else:
@@ -819,7 +971,7 @@ def main(argv):
         return
     state = kind, rows = load(service)
     if cmd == "status":
-        dashboard(service, state)
+        dashboard(service, state, strict=True)
         return
     if cmd == "list":
         show(rows, args.query)

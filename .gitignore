@@ -4,5 +4,7 @@ __pycache__/
 *.env
 socks5.json
 socks5.empty
+socks.pending
+.snapshot-*/
 socks-previous/
 socks-v1-backup*/
